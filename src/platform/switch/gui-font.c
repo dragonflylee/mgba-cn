@@ -11,10 +11,39 @@
 
 #include <GLES3/gl3.h>
 
+#include <switch.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
 #define GLYPH_HEIGHT 24
 #define CELL_HEIGHT 32
 #define CELL_WIDTH 32
 #define MAX_GLYPHS 1024
+
+#define CJK_FONT_SIZE 24
+#define CJK_ATLAS_SIZE 512
+#define CJK_MAX_CACHE 2048
+#define CJK_HASH_BUCKETS 512
+
+enum CjkGlyphState {
+	CJK_GLYPH_BLANK,
+	CJK_GLYPH_METRICS,
+	CJK_GLYPH_READY,
+	CJK_GLYPH_FAILED,
+};
+
+struct CjkGlyphEntry {
+	uint32_t codepoint;
+	int atlasX, atlasY;
+	int width, height;
+	int advanceX;
+	int bearingX, bearingY;
+	enum CjkGlyphState state;
+	struct CjkGlyphEntry* next;
+	struct CjkGlyphEntry* prevLRU;
+	struct CjkGlyphEntry* nextLRU;
+};
 
 static const GLfloat _offsets[] = {
 	0.f, 0.f,
@@ -87,7 +116,25 @@ struct GUIFont {
 	GLfloat dimsData[MAX_GLYPHS][2];
 	GLfloat transformData[2][MAX_GLYPHS][2];
 	GLfloat colorData[MAX_GLYPHS][4];
+
+	/* CJK font rendering */
+	FT_Library ftLibrary;
+	FT_Face cjkFace;
+	GLuint cjkTexture;
+	int cjkAtlasX;
+	int cjkAtlasY;
+	int cjkAtlasRowH;
+	struct CjkGlyphEntry* cjkBuckets[CJK_HASH_BUCKETS];
+	struct CjkGlyphEntry* cjkLRUHead;
+	struct CjkGlyphEntry* cjkLRUTail;
+	int cjkGlyphCount;
+
+	int glyphTex[MAX_GLYPHS];
 };
+
+static struct CjkGlyphEntry* _cjkGetEntry(struct GUIFont* font, uint32_t codepoint, bool render);
+static int _cjkMeasureWidth(struct GUIFont* font, uint32_t codepoint);
+static void _cjkFlushPending(struct GUIFont* font);
 
 static bool _loadTexture(const char* path) {
 	struct VFile* vf = VFileOpen(path, O_RDONLY);
@@ -254,6 +301,38 @@ struct GUIFont* GUIFontCreate(void) {
 
 	glBindVertexArray(0);
 
+	/* Initialize CJK font rendering */
+	font->ftLibrary = NULL;
+	font->cjkFace = NULL;
+	font->cjkTexture = 0;
+	font->cjkAtlasX = 0;
+	font->cjkAtlasY = 0;
+	font->cjkAtlasRowH = 0;
+	font->cjkGlyphCount = 0;
+	font->cjkLRUHead = NULL;
+	font->cjkLRUTail = NULL;
+	memset(font->cjkBuckets, 0, sizeof(font->cjkBuckets));
+
+	if (!FT_Init_FreeType(&font->ftLibrary)) {
+		PlFontData fd;
+		if (R_SUCCEEDED(plGetSharedFontByType(&fd, PlSharedFontType_ChineseSimplified))) {
+			if (!FT_New_Memory_Face(font->ftLibrary, (const FT_Byte*) fd.address, fd.size, 0, &font->cjkFace)) {
+				FT_Set_Pixel_Sizes(font->cjkFace, 0, CJK_FONT_SIZE);
+
+				glGenTextures(1, &font->cjkTexture);
+				glActiveTexture(GL_TEXTURE1);
+				glBindTexture(GL_TEXTURE_2D, font->cjkTexture);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, CJK_ATLAS_SIZE, CJK_ATLAS_SIZE, 0, GL_ALPHA, GL_UNSIGNED_BYTE, NULL);
+				glActiveTexture(GL_TEXTURE0);
+			}
+		}
+	}
+
 	return font;
 }
 
@@ -267,6 +346,28 @@ void GUIFontDestroy(struct GUIFont* font) {
 	glDeleteProgram(font->program);
 	glDeleteTextures(1, &font->font);
 	glDeleteVertexArrays(1, &font->vao);
+
+	/* Clean up CJK resources */
+	if (font->cjkTexture) {
+		glDeleteTextures(1, &font->cjkTexture);
+	}
+	if (font->cjkFace) {
+		FT_Done_Face(font->cjkFace);
+	}
+	if (font->ftLibrary) {
+		FT_Done_FreeType(font->ftLibrary);
+	}
+
+	/* Free CJK glyph cache entries */
+	for (int i = 0; i < CJK_HASH_BUCKETS; ++i) {
+		struct CjkGlyphEntry* entry = font->cjkBuckets[i];
+		while (entry) {
+			struct CjkGlyphEntry* next = entry->next;
+			free(entry);
+			entry = next;
+		}
+	}
+
 	free(font);
 }
 
@@ -276,8 +377,11 @@ unsigned GUIFontHeight(const struct GUIFont* font) {
 }
 
 unsigned GUIFontGlyphWidth(const struct GUIFont* font, uint32_t glyph) {
-	UNUSED(font);
 	if (glyph > 0x7F) {
+		int advance = _cjkMeasureWidth((struct GUIFont*) font, glyph);
+		if (advance >= 0) {
+			return advance;
+		}
 		glyph = '?';
 	}
 	return defaultFontMetrics[glyph].width * 2;
@@ -302,18 +406,337 @@ void GUIFontIconMetrics(const struct GUIFont* font, enum GUIIcon icon, unsigned*
 	}
 }
 
-void GUIFontDrawGlyph(struct GUIFont* font, int x, int y, uint32_t color, uint32_t glyph) {
-	if (glyph > 0x7F) {
-		glyph = '?';
-	}
-	struct GUIFontGlyphMetric metric = defaultFontMetrics[glyph];
+static int _cjkBucketIndex(uint32_t codepoint) {
+	return (int) (codepoint % CJK_HASH_BUCKETS);
+}
 
-	if (font->currentGlyph >= MAX_GLYPHS) {
+static struct CjkGlyphEntry* _cjkLookup(struct GUIFont* font, uint32_t codepoint) {
+	struct CjkGlyphEntry* entry = font->cjkBuckets[_cjkBucketIndex(codepoint)];
+	while (entry) {
+		if (entry->codepoint == codepoint) {
+			return entry;
+		}
+		entry = entry->next;
+	}
+	return NULL;
+}
+
+static void _cjkLRUUnlink(struct GUIFont* font, struct CjkGlyphEntry* entry) {
+	if (entry->prevLRU) {
+		entry->prevLRU->nextLRU = entry->nextLRU;
+	} else {
+		font->cjkLRUHead = entry->nextLRU;
+	}
+	if (entry->nextLRU) {
+		entry->nextLRU->prevLRU = entry->prevLRU;
+	} else {
+		font->cjkLRUTail = entry->prevLRU;
+	}
+	entry->prevLRU = NULL;
+	entry->nextLRU = NULL;
+}
+
+static void _cjkLRUTouch(struct GUIFont* font, struct CjkGlyphEntry* entry) {
+	if (font->cjkLRUHead == entry) {
+		return;
+	}
+	_cjkLRUUnlink(font, entry);
+	entry->nextLRU = font->cjkLRUHead;
+	if (font->cjkLRUHead) {
+		font->cjkLRUHead->prevLRU = entry;
+	}
+	font->cjkLRUHead = entry;
+	if (!font->cjkLRUTail) {
+		font->cjkLRUTail = entry;
+	}
+}
+
+static void _cjkEntryFree(struct GUIFont* font, struct CjkGlyphEntry* entry) {
+	struct CjkGlyphEntry** link = &font->cjkBuckets[_cjkBucketIndex(entry->codepoint)];
+	while (*link) {
+		if (*link == entry) {
+			*link = entry->next;
+			break;
+		}
+		link = &(*link)->next;
+	}
+	_cjkLRUUnlink(font, entry);
+	--font->cjkGlyphCount;
+	free(entry);
+}
+
+static void _cjkEvictOldest(struct GUIFont* font, const struct CjkGlyphEntry* exclude) {
+	struct CjkGlyphEntry* victim = font->cjkLRUTail;
+	while (victim && victim == exclude) {
+		victim = victim->prevLRU;
+	}
+	if (victim) {
+		_cjkEntryFree(font, victim);
+	}
+}
+
+static struct CjkGlyphEntry* _cjkAlloc(struct GUIFont* font, uint32_t codepoint) {
+	struct CjkGlyphEntry* entry = calloc(1, sizeof(struct CjkGlyphEntry));
+	if (!entry) {
+		return NULL;
+	}
+	entry->codepoint = codepoint;
+	entry->state = CJK_GLYPH_METRICS;
+
+	int bucket = _cjkBucketIndex(codepoint);
+	entry->next = font->cjkBuckets[bucket];
+	font->cjkBuckets[bucket] = entry;
+	++font->cjkGlyphCount;
+
+	entry->nextLRU = font->cjkLRUHead;
+	if (font->cjkLRUHead) {
+		font->cjkLRUHead->prevLRU = entry;
+	}
+	font->cjkLRUHead = entry;
+	if (!font->cjkLRUTail) {
+		font->cjkLRUTail = entry;
+	}
+
+	if (font->cjkGlyphCount > CJK_MAX_CACHE) {
+		_cjkEvictOldest(font, entry);
+	}
+	return entry;
+}
+
+static bool _cjkLoadGlyph(struct GUIFont* font, uint32_t codepoint) {
+	FT_UInt glyphIndex = FT_Get_Char_Index(font->cjkFace, codepoint);
+	if (!glyphIndex && codepoint != 0) {
+		return false;
+	}
+	return !FT_Load_Glyph(font->cjkFace, glyphIndex, FT_LOAD_DEFAULT);
+}
+
+static bool _cjkLoadMetrics(struct GUIFont* font, struct CjkGlyphEntry* entry, uint32_t codepoint) {
+	if (!_cjkLoadGlyph(font, codepoint)) {
+		return false;
+	}
+	FT_GlyphSlot slot = font->cjkFace->glyph;
+	entry->advanceX = slot->advance.x >> 6;
+	entry->bearingX = slot->metrics.horiBearingX >> 6;
+	entry->bearingY = slot->metrics.horiBearingY >> 6;
+	entry->width = (slot->metrics.width + 63) >> 6;
+	entry->height = (slot->metrics.height + 63) >> 6;
+	return true;
+}
+
+static void _cjkFlushPending(struct GUIFont* font) {
+	if (font->currentGlyph > 0) {
 		GUIFontDrawSubmit(font);
+	}
+}
+
+static void _cjkResetCache(struct GUIFont* font, struct CjkGlyphEntry* keep) {
+	for (int i = 0; i < CJK_HASH_BUCKETS; ++i) {
+		struct CjkGlyphEntry* entry = font->cjkBuckets[i];
+		while (entry) {
+			struct CjkGlyphEntry* next = entry->next;
+			if (entry != keep) {
+				free(entry);
+			}
+			entry = next;
+		}
+		font->cjkBuckets[i] = NULL;
+	}
+	font->cjkLRUHead = font->cjkLRUTail = NULL;
+	font->cjkGlyphCount = 0;
+	if (keep) {
+		keep->next = NULL;
+		keep->prevLRU = keep->nextLRU = NULL;
+		font->cjkBuckets[_cjkBucketIndex(keep->codepoint)] = keep;
+		font->cjkLRUHead = font->cjkLRUTail = keep;
+		font->cjkGlyphCount = 1;
+	}
+}
+
+static bool _cjkAtlasPlace(struct GUIFont* font, struct CjkGlyphEntry* entry, int gw, int gh) {
+	if (gw > CJK_ATLAS_SIZE || gh > CJK_ATLAS_SIZE) {
+		return false;
+	}
+	if (font->cjkAtlasX + gw > CJK_ATLAS_SIZE) {
+		font->cjkAtlasX = 0;
+		font->cjkAtlasY += font->cjkAtlasRowH;
+		font->cjkAtlasRowH = 0;
+	}
+	if (font->cjkAtlasY + gh > CJK_ATLAS_SIZE) {
+		_cjkFlushPending(font);
+		_cjkResetCache(font, entry);
+		font->cjkAtlasX = 0;
+		font->cjkAtlasY = 0;
+		font->cjkAtlasRowH = 0;
+	}
+	entry->atlasX = font->cjkAtlasX;
+	entry->atlasY = font->cjkAtlasY;
+	font->cjkAtlasX += gw;
+	if (gh > font->cjkAtlasRowH) {
+		font->cjkAtlasRowH = gh;
+	}
+	return true;
+}
+
+static bool _cjkRenderGlyph(struct GUIFont* font, struct CjkGlyphEntry* entry, uint32_t codepoint) {
+	if (!_cjkLoadGlyph(font, codepoint)) {
+		return false;
+	}
+	FT_GlyphSlot slot = font->cjkFace->glyph;
+	if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL)) {
+		return false;
+	}
+	FT_Bitmap* bitmap = &slot->bitmap;
+	if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY) {
+		return false;
+	}
+
+	int gw = bitmap->width;
+	int gh = bitmap->rows;
+	if (gw <= 0 || gh <= 0) {
+		entry->width = 0;
+		entry->height = 0;
+		entry->state = CJK_GLYPH_BLANK;
+		return true;
+	}
+
+	entry->width = gw;
+	entry->height = gh;
+	entry->bearingX = slot->bitmap_left;
+	entry->bearingY = slot->bitmap_top;
+
+	if (!_cjkAtlasPlace(font, entry, gw, gh)) {
+		return false;
+	}
+
+	glActiveTexture(GL_TEXTURE1);
+	glBindTexture(GL_TEXTURE_2D, font->cjkTexture);
+	GLint oldUnpackAlignment;
+	glGetIntegerv(GL_UNPACK_ALIGNMENT, &oldUnpackAlignment);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	for (int row = 0; row < gh; ++row) {
+		glTexSubImage2D(GL_TEXTURE_2D, 0, entry->atlasX, entry->atlasY + row, gw, 1,
+			GL_ALPHA, GL_UNSIGNED_BYTE, bitmap->buffer + row * bitmap->pitch);
+	}
+	glPixelStorei(GL_UNPACK_ALIGNMENT, oldUnpackAlignment);
+	glActiveTexture(GL_TEXTURE0);
+
+	entry->state = CJK_GLYPH_READY;
+	return true;
+}
+
+static struct CjkGlyphEntry* _cjkGetEntry(struct GUIFont* font, uint32_t codepoint, bool render) {
+	if (!font->cjkFace) {
+		return NULL;
+	}
+
+	struct CjkGlyphEntry* entry = _cjkLookup(font, codepoint);
+	if (entry) {
+		_cjkLRUTouch(font, entry);
+		if (render && entry->state == CJK_GLYPH_METRICS) {
+			if (!_cjkRenderGlyph(font, entry, codepoint)) {
+				entry->state = CJK_GLYPH_FAILED;
+			}
+		}
+		return entry;
+	}
+
+	entry = _cjkAlloc(font, codepoint);
+	if (!entry) {
+		return NULL;
+	}
+	if (!_cjkLoadMetrics(font, entry, codepoint)) {
+		entry->state = CJK_GLYPH_FAILED;
+		return entry;
+	}
+	if (entry->width <= 0 || entry->height <= 0) {
+		entry->state = CJK_GLYPH_BLANK;
+		return entry;
+	}
+	if (render && !_cjkRenderGlyph(font, entry, codepoint)) {
+		entry->state = CJK_GLYPH_FAILED;
+	}
+	return entry;
+}
+
+static int _cjkMeasureWidth(struct GUIFont* font, uint32_t codepoint) {
+	if (!font->cjkFace) {
+		return -1;
+	}
+	struct CjkGlyphEntry* entry = _cjkLookup(font, codepoint);
+	if (entry) {
+		if (entry->state == CJK_GLYPH_FAILED) {
+			return -1;
+		}
+		return entry->advanceX;
+	}
+	if (!_cjkLoadGlyph(font, codepoint)) {
+		return -1;
+	}
+	return font->cjkFace->glyph->advance.x >> 6;
+}
+
+static void _cjkDrawGlyph(struct GUIFont* font, int x, int y, uint32_t color, uint32_t glyph) {
+	struct CjkGlyphEntry* entry = _cjkGetEntry(font, glyph, true);
+	if (!entry) {
+		return;
+	}
+	if (entry->state == CJK_GLYPH_FAILED) {
+		struct GUIFontGlyphMetric metric = defaultFontMetrics['?'];
+		int offset = font->currentGlyph;
+		font->originData[offset][0] = x;
+		font->originData[offset][1] = y - GLYPH_HEIGHT + metric.padding.top * 2;
+		font->originData[offset][2] = 0;
+		font->glyphData[offset][0] = ('?' & 15) * CELL_WIDTH + metric.padding.left * 2;
+		font->glyphData[offset][1] = ('?' >> 4) * CELL_HEIGHT + metric.padding.top * 2;
+		font->dimsData[offset][0] = CELL_WIDTH - (metric.padding.left + metric.padding.right) * 2;
+		font->dimsData[offset][1] = CELL_HEIGHT - (metric.padding.top + metric.padding.bottom) * 2;
+		font->transformData[0][offset][0] = 1.0f;
+		font->transformData[0][offset][1] = 0.0f;
+		font->transformData[1][offset][0] = 0.0f;
+		font->transformData[1][offset][1] = 1.0f;
+		font->colorData[offset][0] = (color & 0xFF) / 255.0f;
+		font->colorData[offset][1] = ((color >> 8) & 0xFF) / 255.0f;
+		font->colorData[offset][2] = ((color >> 16) & 0xFF) / 255.0f;
+		font->colorData[offset][3] = ((color >> 24) & 0xFF) / 255.0f;
+		font->glyphTex[offset] = 0;
+		++font->currentGlyph;
+		return;
+	}
+	if (entry->state != CJK_GLYPH_READY || entry->width <= 0) {
+		return;
 	}
 
 	int offset = font->currentGlyph;
+	font->originData[offset][0] = x + entry->bearingX;
+	font->originData[offset][1] = y - entry->bearingY;
+	font->originData[offset][2] = 0;
+	font->glyphData[offset][0] = entry->atlasX;
+	font->glyphData[offset][1] = entry->atlasY;
+	font->dimsData[offset][0] = entry->width;
+	font->dimsData[offset][1] = entry->height;
+	font->transformData[0][offset][0] = 1.0f;
+	font->transformData[0][offset][1] = 0.0f;
+	font->transformData[1][offset][0] = 0.0f;
+	font->transformData[1][offset][1] = 1.0f;
+	font->colorData[offset][0] = (color & 0xFF) / 255.0f;
+	font->colorData[offset][1] = ((color >> 8) & 0xFF) / 255.0f;
+	font->colorData[offset][2] = ((color >> 16) & 0xFF) / 255.0f;
+	font->colorData[offset][3] = ((color >> 24) & 0xFF) / 255.0f;
+	font->glyphTex[offset] = 1;
+	++font->currentGlyph;
+}
 
+void GUIFontDrawGlyph(struct GUIFont* font, int x, int y, uint32_t color, uint32_t glyph) {
+	if (font->currentGlyph >= MAX_GLYPHS) {
+		GUIFontDrawSubmit(font);
+	}
+	if (glyph > 0x7F) {
+		_cjkDrawGlyph(font, x, y, color, glyph);
+		return;
+	}
+	struct GUIFontGlyphMetric metric = defaultFontMetrics[glyph];
+	int offset = font->currentGlyph;
 	font->originData[offset][0] = x;
 	font->originData[offset][1] = y - GLYPH_HEIGHT + metric.padding.top * 2;
 	font->originData[offset][2] = 0;
@@ -329,7 +752,7 @@ void GUIFontDrawGlyph(struct GUIFont* font, int x, int y, uint32_t color, uint32
 	font->colorData[offset][1] = ((color >> 8) & 0xFF) / 255.0f;
 	font->colorData[offset][2] = ((color >> 16) & 0xFF) / 255.0f;
 	font->colorData[offset][3] = ((color >> 24) & 0xFF) / 255.0f;
-
+	font->glyphTex[offset] = 0;
 	++font->currentGlyph;
 }
 
@@ -429,52 +852,73 @@ void GUIFontDrawIconSize(struct GUIFont* font, int x, int y, int w, int h, uint3
 	font->colorData[offset][1] = ((color >> 8) & 0xFF) / 255.0f;
 	font->colorData[offset][2] = ((color >> 16) & 0xFF) / 255.0f;
 	font->colorData[offset][3] = ((color >> 24) & 0xFF) / 255.0f;
+        font->glyphTex[offset] = 0;
 
 	++font->currentGlyph;
 }
 
+static void _uploadRange(struct GUIFont* font, int first, int count) {
+	glBindBuffer(GL_ARRAY_BUFFER, font->originVbo);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 3 * count, &font->originData[first][0]);
+
+	glBindBuffer(GL_ARRAY_BUFFER, font->glyphVbo);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * count, &font->glyphData[first][0]);
+
+	glBindBuffer(GL_ARRAY_BUFFER, font->dimsVbo);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * count, &font->dimsData[first][0]);
+
+	glBindBuffer(GL_ARRAY_BUFFER, font->transformVbo[0]);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * count, &font->transformData[0][first][0]);
+
+	glBindBuffer(GL_ARRAY_BUFFER, font->transformVbo[1]);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * count, &font->transformData[1][first][0]);
+
+	glBindBuffer(GL_ARRAY_BUFFER, font->colorVbo);
+	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 4 * count, &font->colorData[first][0]);
+}
+
 void GUIFontDrawSubmit(struct GUIFont* font) {
+	if (font->currentGlyph <= 0) {
+		return;
+	}
+
 	glUseProgram(font->program);
 	glBindVertexArray(font->vao);
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, font->font);
 
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
 	glUniform1i(font->texLocation, 0);
 
-	glBindBuffer(GL_ARRAY_BUFFER, font->originVbo);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 3 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 3 * font->currentGlyph, font->originData);
+	int total = font->currentGlyph;
+	int i = 0;
+	while (i < total) {
+		int tex = font->glyphTex[i];
+		int start = i;
+		while (i < total && font->glyphTex[i] == tex) {
+			++i;
+		}
+		int count = i - start;
+		_uploadRange(font, start, count);
 
-	glBindBuffer(GL_ARRAY_BUFFER, font->glyphVbo);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 2 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * font->currentGlyph, font->glyphData);
+		if (tex) {
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, font->cjkTexture);
+			glUniform1f(font->cutoffLocation, 0.05f);
+			glUniform3f(font->colorModulusLocation, 1.f, 1.f, 1.f);
+			glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, count);
+		} else {
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, font->font);
+			glUniform1f(font->cutoffLocation, 0.1f);
+			glUniform3f(font->colorModulusLocation, 0.f, 0.f, 0.f);
+			glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, count);
 
-	glBindBuffer(GL_ARRAY_BUFFER, font->dimsVbo);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 2 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * font->currentGlyph, font->dimsData);
-
-	glBindBuffer(GL_ARRAY_BUFFER, font->transformVbo[0]);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 2 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * font->currentGlyph, font->transformData[0]);
-
-	glBindBuffer(GL_ARRAY_BUFFER, font->transformVbo[1]);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 2 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 2 * font->currentGlyph, font->transformData[1]);
-
-	glBindBuffer(GL_ARRAY_BUFFER, font->colorVbo);
-	glBufferData(GL_ARRAY_BUFFER, sizeof(GLfloat) * 4 * MAX_GLYPHS, NULL, GL_STREAM_DRAW);
-	glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(GLfloat) * 4 * font->currentGlyph, font->colorData);
-
-	glUniform1f(font->cutoffLocation, 0.1f);
-	glUniform3f(font->colorModulusLocation, 0.f, 0.f, 0.f);
-	glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, font->currentGlyph);
-
-	glUniform1f(font->cutoffLocation, 0.7f);
-	glUniform3f(font->colorModulusLocation, 1.f, 1.f, 1.f);
-	glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, font->currentGlyph);
+			glUniform1f(font->cutoffLocation, 0.7f);
+			glUniform3f(font->colorModulusLocation, 1.f, 1.f, 1.f);
+			glDrawArraysInstanced(GL_TRIANGLE_FAN, 0, 4, count);
+		}
+	}
 
 	font->currentGlyph = 0;
 
